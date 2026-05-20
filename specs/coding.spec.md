@@ -55,7 +55,16 @@ CREATE TABLE session (
 
 CREATE INDEX idx_session_task    ON session(task_id);
 CREATE INDEX idx_session_started ON session(started_at);
+
+-- App settings live in the same DB as a tiny key-value table. Keeps schema
+-- migrations simple and avoids a separate settings file format.
+CREATE TABLE setting (
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
 ```
+
+Setting keys used in v1: `autostart_enabled` (bool as "0"/"1"), `prompts_enabled` (bool), `prompt_interval_minutes` (int), `default_snooze_minutes` (int), `prompts_snoozed_until` (epoch millis or absent).
 
 **Invariants:**
 - At most one row in `session` has `ended_at IS NULL` at any time. Enforced in app code (see Repository), and by a partial unique index for belt-and-suspenders durability:
@@ -128,9 +137,89 @@ All `id` fields above are UUID v4 strings (see Data model § Generating IDs).
 - WAL mode is enabled on the SQLite connection (`PRAGMA journal_mode=WAL`) so reads don't block the writer.
 - Schema migrations are managed by SQLDelight's `Schema.migrate(driver, oldVersion, newVersion)` mechanism via `.sqm` files alongside the `.sq` source.
 
+### `SettingsRepository` (commonMain)
+
+Settings live in the same SQLite DB as tasks (see Data model). The repository wraps the key-value `setting` table behind a typed surface:
+
+```kotlin
+interface SettingsRepository {
+    fun observe(): Flow<Settings>
+
+    suspend fun setAutostartEnabled(enabled: Boolean)
+    suspend fun setPromptsEnabled(enabled: Boolean)
+    suspend fun setPromptIntervalMinutes(minutes: Int)
+    suspend fun setDefaultSnoozeMinutes(minutes: Int)
+
+    /** Suppress prompts until the given instant. Pass null to clear an active snooze. */
+    suspend fun snoozePromptsUntil(until: Instant?)
+    fun observeSnoozedUntil(): Flow<Instant?>
+}
+
+data class Settings(
+    val autostartEnabled: Boolean,     // default false
+    val promptsEnabled: Boolean,        // default true
+    val promptIntervalMinutes: Int,     // default 30, valid range 5..240
+    val defaultSnoozeMinutes: Int,      // 15, 30, or 60 — default 30
+)
+```
+
+Defaults are written on first run if absent. Updates take effect immediately for all observers — there is no in-memory cache outside the Flow.
+
 ### In-memory variant (testing)
 
 Repository tests use the in-memory SQLite URL `jdbc:sqlite::memory:` via the same `JdbcSqliteDriver` — no separate test double, the real implementation is exercised against an ephemeral DB.
+
+---
+
+## Tray icon
+
+- Use Compose Multiplatform Desktop's built-in tray support (`Tray` inside the `application { }` block).
+- Single click on the icon raises and focuses the main window. If the main window was closed, it is recreated.
+- The application lifetime is owned by `application { }`, not by the main window. Closing the main window dispatches `MainWindowState.visible = false`; it does **not** call `exitApplication()`. Only the Quit menu item / `Cmd+Q` / `Alt+F4` calls `exitApplication()`.
+- No quick-actions menu in v1 — click-to-open is the only interaction.
+
+---
+
+## Check-in prompt scheduler
+
+- A long-lived coroutine started in `Main.kt` on app launch, scoped to the application's `CoroutineScope`. It does not stop when the main window closes.
+- Reads `Settings.promptsEnabled`, `Settings.promptIntervalMinutes`, and `SettingsRepository.observeSnoozedUntil()` reactively. On any change, the loop recomputes its next-fire instant.
+- Next-fire time is derived: `max(lastInteractionInstant + intervalMinutes, snoozedUntil ?: Instant.MIN)`. It is not persisted directly — it is recomputed at launch from `snoozedUntil` (persisted) plus the interval, so a restart neither bypasses nor lengthens an active snooze.
+- When the next-fire instant is reached, the scheduler opens a Compose `Window` configured as:
+  - `alwaysOnTop = true`
+  - `focusable = true` (request focus on appear)
+  - `undecorated = false`, centered on the primary screen
+- On macOS, the window also sets `NSWindow.collectionBehavior |= [.canJoinAllSpaces, .fullScreenAuxiliary]` via JNA + Foundation calls so the prompt follows the user across desktop spaces. This is JVM-only code under `jvmMain/desktop/`.
+- The prompt window does its own state collection from `TaskRepository.observeActiveSession()` to render the "Still working on X?" vs "What are you working on?" variant.
+- Every user action on the prompt (Yes / Switch / Stop / Not right now / Snooze / OS close) updates `lastInteractionInstant`, which resets the schedule.
+
+---
+
+## Autostart on login
+
+- Defined by one interface, lives in `jvmMain/data/`:
+  ```kotlin
+  interface AutostartManager {
+      suspend fun isEnabled(): Boolean      // reads OS state
+      suspend fun setEnabled(enabled: Boolean)
+  }
+  ```
+- Three implementations, picked at runtime by `System.getProperty("os.name")`:
+  - `MacAutostartManager` — wraps `SMAppService.mainAppService.register()` / `.unregister()`. macOS 13+ only. On macOS 12 or earlier, the Preferences toggle is disabled with a tooltip explaining the requirement.
+  - `WindowsAutostartManager` — writes / removes `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\WorkTracker` by shelling out to `reg.exe`. Avoids a native registry-access dependency.
+  - `LinuxAutostartManager` — writes / removes `~/.config/autostart/com.roideuniverse.worktracker.desktop`.
+- State of truth is the OS. The DB-stored `autostart_enabled` reflects the user's intent and last known state; on Preferences open, the UI reads the OS and reconciles.
+- The Preferences UI calls `setEnabled(...)` on toggle, then mirrors the new state into `SettingsRepository`.
+
+---
+
+## Preferences UI
+
+- A second Compose `Window` opened on demand from a `MenuBar` item on the main window (`Preferences…` on macOS sits in the app menu via Compose's macOS menu integration).
+- Lives in `commonMain/ui/preferences/`.
+- Reads `SettingsRepository.observe()` for the four settings, plus `AutostartManager.isEnabled()` on open for the OS-reported state.
+- Non-modal — can be open alongside the main window and the check-in prompt.
+- Changes propagate live; no Apply button.
 
 ---
 
@@ -138,23 +227,31 @@ Repository tests use the in-memory SQLite URL `jdbc:sqlite::memory:` via the sam
 
 ```
 UI (Compose, commonMain)
-  observes Flow<…>
-        │
-        ▼
-TaskRepository  (interface, commonMain)
-        ▲
-        │ implements
-TaskRepositoryImpl  (jvmMain)
-        │
-        ▼
-SQLDelight Database  (generated)
-        │
-        ▼
-JDBC SQLite driver  (Xerial, jvmMain)
+  ├── main window (task list)
+  ├── prompt window (check-in)
+  └── preferences window
+        observes Flow<…>
+                │
+                ▼
+TaskRepository   SettingsRepository   (interfaces, commonMain)
+        ▲                ▲
+        │                │ implements
+TaskRepositoryImpl   SettingsRepositoryImpl   (jvmMain)
+        │                │
+        ▼                ▼
+            SQLDelight Database (task, session, setting)
+                          │
+                          ▼
+              JDBC SQLite driver (Xerial, jvmMain)
+
+In parallel:
+  AutostartManager (interface, jvmMain) — Mac / Windows / Linux impls
+  Prompt scheduler — long-lived coroutine in Main.kt, opens prompt window
+  Tray icon — declared in the application { } block, opens main window
 ```
 
-- The UI never depends on the implementation, only on the interface plus its data classes.
-- Wiring (creating the DB driver, applying the schema, instantiating `TaskRepositoryImpl`) lives in `Main.kt` for now. If wiring grows past a screenful, factor a small `AppContainer` object — not a DI framework.
+- The UI never depends on the implementation, only on the interfaces plus their data classes.
+- Wiring (DB driver, schema, repository instances, autostart manager, scheduler, tray) lives in `Main.kt`. Once it grows past a screenful, factor a small `AppContainer` object — not a DI framework.
 
 ---
 
@@ -185,6 +282,9 @@ JDBC SQLite driver  (Xerial, jvmMain)
   - Stop active session
   - Crash recovery: an active session row from a previous "run" is observed as the active session on a fresh `TaskRepositoryImpl` against the same DB
   - Today's total respects the local-midnight boundary
+- `SettingsRepository` tests cover: defaults written on first run, each setter persists and re-emits via `observe()`, `snoozePromptsUntil` round-trips through `observeSnoozedUntil`.
+- Prompt-scheduler tests run with a virtual clock (`kotlinx.coroutines.test.TestScope`) and verify: next-fire honours `intervalMinutes`, snooze pushes next-fire to `snoozedUntil`, an interaction resets the schedule, and disabling prompts halts firing.
+- `AutostartManager` per-OS implementations are not unit-tested (they side-effect the host OS). Their integration is covered by manual smoke tests pre-release.
 - UI tests are not required for v1. If they're added later, use the Compose Multiplatform UI test harness in `jvmTest`.
 
 ---
