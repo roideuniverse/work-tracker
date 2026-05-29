@@ -13,9 +13,11 @@ Behavior spec describes *what*. Coding spec describes *how*. They do not overlap
 
 ## Architecture
 
-- Single-window Compose Desktop app. One screen for now: list of tasks with a start/stop button per task.
-- A `TaskRepository` exposes domain operations (create task, start/stop session, query totals) and reactive `Flow`s. UI observes; UI never touches the DB directly.
-- Persistence is SQLite via SQLDelight. The DB lives in the per-OS app data directory.
+- Compose Desktop app with three windows (main task list, periodic check-in prompt, preferences) plus a minimal OS-tray icon. The application lifetime is owned by `application { }`, not by any single window — closing the main window hides it but keeps timers and the prompt scheduler running.
+- `TaskRepository` exposes task / session operations and reactive `Flow`s. `SettingsRepository` exposes the four user settings (autostart, prompts on/off, interval, default snooze) plus snooze state. UI observes; UI never touches the DB directly.
+- A long-lived prompt-scheduler coroutine in `Main.kt` opens an always-on-top check-in window on each interval, derives next-fire from `interval` + `snoozedUntil`.
+- An `AutostartManager` interface has per-OS implementations (`SMAppService` on macOS 13+, `reg.exe` shell-out on Windows, `~/.config/autostart/*.desktop` on Linux). State of truth is the OS, not the DB.
+- Persistence is SQLite via SQLDelight. The DB lives in the per-OS app data directory and holds tasks, sessions, and settings.
 - Active session state is persisted on every start/stop transition, so a crash never loses time.
 
 ## Project structure

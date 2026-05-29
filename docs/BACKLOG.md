@@ -18,12 +18,6 @@ _(none yet — app is still the starter scaffold)_
 
 ## Enhancements
 
-- **Initialize as a git repository** — project is currently not under version control
-  (`README.md`, `composeApp/`, etc. exist but no `.git`). Should `git init`, commit
-  the scaffold + the new spec/doc set as the first commit, and set up `.gitignore`
-  if not already present.
-  *Size:* S *Tags:* repo, dx
-
 - **Wire up SQLDelight** — add the `app.cash.sqldelight` plugin to the Gradle build,
   add the `sqlite-driver` dependency to `jvmMain`, configure the database name and
   package, and add the schema/queries described in `specs/coding.spec.md` under
@@ -82,6 +76,56 @@ _(none yet — app is still the starter scaffold)_
   repository contract without needing a UI runner.
   *Size:* S *Tags:* ci, dx
 
+- **`setting` table + `SettingsRepository`** — extend the SQLDelight schema with the
+  key-value `setting` table from `specs/coding.spec.md` § Data model. Implement
+  `SettingsRepository` (commonMain interface + JVM impl) with defaults written on
+  first run. Repository tests cover round-trip of each setter and `snoozePromptsUntil`.
+  *Size:* M *Tags:* database, settings, tests
+
+- **Tray icon (minimal)** — add a tray icon declared in `application { }`. Single
+  click opens or focuses the main window; if closed, recreate it. Move main-window
+  lifetime out of `exitApplication()` — closing it hides only. Quit happens via
+  Quit menu / `Cmd+Q` / `Alt+F4`.
+  *Size:* S *Tags:* ui, desktop-lifecycle, tray
+
+- **Check-in prompt window** — Compose `Window(alwaysOnTop = true)` rendering the
+  two variants (active session vs no session) per `specs/behavior.spec.md` § Check-in
+  prompt. Includes the snooze buttons (15m / 30m / 1h / Off for today) with the
+  user's default-snooze preselected.
+  *Size:* M *Tags:* ui, compose, prompt
+
+- **Prompt scheduler coroutine** — long-lived coroutine in `Main.kt` that watches
+  `Settings.promptsEnabled`, `promptIntervalMinutes`, and `observeSnoozedUntil()`
+  and opens the prompt window at the right time. Next-fire derivation per
+  `specs/coding.spec.md` § Check-in prompt scheduler. Tested under `TestScope` /
+  virtual clock.
+  *Size:* M *Tags:* scheduler, coroutines, tests
+
+- **macOS: prompt follows desktop spaces** — set
+  `NSWindow.collectionBehavior |= [.canJoinAllSpaces, .fullScreenAuxiliary]` on the
+  prompt window via JNA + Foundation so the prompt appears wherever the user is.
+  macOS-only; safely no-op elsewhere.
+  *Size:* S *Tags:* macos, jna, prompt
+
+- **`AutostartManager` (macOS)** — `SMAppService.mainAppService` register / unregister.
+  Disable the Preferences toggle on macOS 12 or earlier with a tooltip explaining
+  the OS-version requirement.
+  *Size:* S *Tags:* macos, autostart
+
+- **`AutostartManager` (Windows)** — write / remove `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\WorkTracker`
+  via `reg.exe` shell-out. Avoid pulling in a native registry-access dependency.
+  *Size:* S *Tags:* windows, autostart
+
+- **`AutostartManager` (Linux)** — write / remove
+  `~/.config/autostart/com.roideuniverse.worktracker.desktop`. Generate the
+  `.desktop` content from a template at install time.
+  *Size:* S *Tags:* linux, autostart
+
+- **Preferences window** — second Compose `Window` opened from the OS application
+  menu (`Preferences…`). Four settings per spec: autostart, prompts on/off,
+  prompt interval, default snooze. Non-modal, live-updating, no Apply button.
+  *Size:* M *Tags:* ui, compose, settings
+
 ---
 
 ## Features
@@ -117,9 +161,11 @@ _(none yet — app is still the starter scaffold)_
   the window being focused. Requires native key-hook on each OS; non-trivial.
   *Size:* L *Tags:* desktop, future
 
-- **System tray icon** — quick start/stop and active task name in the tray. Compose
-  Multiplatform Desktop has tray support out of the box.
-  *Size:* M *Tags:* desktop, future
+- **Quick-actions tray menu** — extend the v1 minimal tray icon with a quick menu:
+  active task name + elapsed, Start / Stop most-recent, Pause prompts for 30 min,
+  Open window, Quit. v1 ships only the click-to-open icon; the menu is the next
+  enhancement on the tray surface.
+  *Size:* M *Tags:* desktop, tray, future
 
 - **Cloud sync via Atoms Lithium CRDT** — once the desktop app is solid, lift the
   source-of-truth from local SQLite into a Lithium-managed CRDT replicated through a

@@ -76,9 +76,80 @@ Display rules:
 ## Persistence
 
 - All state is persisted to a local SQLite database in the OS-appropriate user data dir (e.g. `~/Library/Application Support/com.roideuniverse.worktracker/work-tracker.db` on macOS).
-- Closing the window **does not stop a running timer** — the session keeps running until explicitly stopped or the user quits the app. (Quit behavior: see below.)
+- Closing the main window **does not stop a running timer and does not quit the app** — the tray icon and timers stay alive. The session keeps running until explicitly stopped or the user quits the app via the OS application menu. (Quit behavior: see below.)
 - On force-quit / crash: the active session row remains in the DB with `ended_at = null`. On next launch, the app shows that session as still running, with elapsed time computed from `started_at` to `now`. The user can choose to keep timing or stop it; either way, no time is silently lost.
-- On graceful quit (`Cmd+Q` / window close + explicit Quit menu): the running session is stopped first, then the app exits.
+- On graceful quit (`Cmd+Q` / `Alt+F4` / explicit Quit menu): the running session is stopped first, then the app exits.
+
+---
+
+## Tray icon
+
+The app maintains an icon in the OS notification area: macOS menu bar, Windows system tray, Linux system tray (where the desktop environment supports it).
+
+- Single-click the icon to open (or focus, if already open) the main window.
+- v1 keeps the icon **minimal** — clicking opens the window; there is no quick-actions menu. The tray icon exists primarily so the app's continued running is visible and so the user has a way back to the window after closing it.
+- Closing the main window hides it; the tray icon and any running session continue. Reopening from the tray restores the window with the same state.
+- Quit happens only via the OS application menu's Quit item, `Cmd+Q` (macOS), or `Alt+F4` (Windows / Linux).
+
+---
+
+## Check-in prompt
+
+At a configurable interval (default **30 minutes**), the app surfaces an always-on-top window prompting the user to confirm or update what they are working on.
+
+- The window appears on top of other apps and across desktop spaces, visually loud and hard to miss. **The operating system prevents apps from stealing keyboard focus from the user's active app** — the prompt is highly visible, but the user must click it to interact. This is a hard OS limit, not a v1 simplification.
+- The prompt is enabled by default. It can be turned off entirely in Preferences.
+
+Contents of the prompt:
+
+- **If a session is currently running** — "Still working on **<task>**?" with the elapsed session time.
+  - **Yes** — dismiss; the timer keeps running.
+  - **Switch task** — opens the task picker / new-task input. Starting a different task auto-stops the prior session (standard rule).
+  - **Stop** — ends the active session.
+- **If no session is currently running** — "What are you working on?"
+  - A free-text input that creates and starts a task (or picks an existing one from a suggestion list).
+  - **Not right now** — dismiss without starting anything.
+
+All variants offer **Snooze**: 15 minutes, 30 minutes, 1 hour, or **Off for today** (suppress until next local midnight). The user's default-snooze preference (set in Preferences) is the preselected button.
+
+Scheduling rules:
+
+- The prompt schedule resets after every prompt interaction — the next prompt fires N minutes from then, not from app launch or from the previous tick.
+- Snooze state is persisted, so quitting and relaunching the app does not bypass an active snooze.
+- Closing the prompt via the OS close button (red X / X) counts as "dismiss without snooze" — the schedule resets and the next prompt fires after a full interval.
+
+---
+
+## Autostart on login
+
+The app can be configured to start automatically when the user logs in to their computer.
+
+- Default is **off** — the user opts in via Preferences.
+- When enabled, the app starts **minimized to the tray** (no main window opens on login). Any unresolved active session (`ended_at IS NULL`) resumes normally per Persistence, and the check-in scheduler runs from the moment of launch.
+- Toggling the setting takes effect immediately and writes / removes the OS-specific autostart artifact:
+  - macOS: a Login Item registered via `SMAppService` (macOS 13+).
+  - Windows: a `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` registry entry.
+  - Linux: a `.desktop` file under `~/.config/autostart/`.
+- If the OS artifact is removed externally (e.g. the user disables the login item in System Settings), the next time Preferences is opened it reflects the OS-reported state.
+
+---
+
+## Preferences
+
+A small Preferences window, opened from the OS application menu (macOS app menu → Preferences; Windows / Linux: File → Preferences).
+
+Settings exposed in v1:
+
+- **Autostart on login** — on / off.
+- **Check-in prompts** — on / off.
+- **Prompt interval** — integer minutes (default 30, valid range 5–240).
+- **Default snooze** — 15 / 30 / 60 minutes (controls which snooze button is preselected on the prompt).
+
+Behavior:
+
+- Changes take effect immediately — there is no Apply button.
+- Preferences is non-modal; the main window and the check-in prompt can appear alongside it.
+- Settings are persisted in the same SQLite DB as tasks (see coding spec § Data model).
 
 ---
 
@@ -89,7 +160,9 @@ Display rules:
 - Invoicing, billing, or hourly-rate calculations
 - Tags, projects above tasks, or any hierarchy
 - Calendar / chart visualizations beyond the daily and all-time totals on each row
-- Reminders, notifications, idle detection, auto-pause
+- Idle detection, auto-pause (the check-in prompt covers the "are you actually working?" case for v1)
+- OS notification banners — the check-in prompt uses an always-on-top window, not the system notification center
+- A quick-actions tray menu (start/stop most-recent from the tray) — v1 ships a minimal tray icon only
 - Import / export (other than the raw SQLite file on disk)
 
 ---
@@ -102,7 +175,7 @@ Display rules:
 - Daily / weekly summary view (calendar heatmap or bar chart)
 - CSV / JSON export
 - Global keyboard shortcuts for start / stop / switch
-- System tray icon with quick start/stop
+- Quick-actions tray menu (active task name, start/stop most-recent from the tray icon) — v1 ships a minimal tray icon; the menu is a future enhancement
 - **Android viewer** — read-only companion app (Compose Multiplatform Android target) that displays the user's tasks and totals from the cloud-synced state
 - **iOS viewer** — same as Android, on iOS (Compose Multiplatform iOS target)
 - **Web / Chrome extension viewer** — small browser-based viewer of the synced state
